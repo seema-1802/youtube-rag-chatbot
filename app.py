@@ -1,8 +1,6 @@
 
 import streamlit as st
 import re
-import os
-import json
 
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -10,13 +8,10 @@ from sentence_transformers import SentenceTransformer
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
-from langchain_community.vectorstores import FAISS
-
 from langchain_core.prompts import ChatPromptTemplate
 
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
 from langchain_groq import ChatGroq
 
 
@@ -43,11 +38,15 @@ st.divider()
 # STEP 2: GROQ API KEY
 # ==================================================
 
-groq_key = st.secrets.get("GROQ_API_KEY")
+try:
+    groq_key = st.secrets["GROQ_API_KEY"]
 
-if not groq_key:
+except Exception:
 
-    st.error("GROQ_API_KEY is not configured.")
+    st.error(
+        "GROQ_API_KEY is missing. "
+        "Please configure it in Streamlit Secrets."
+    )
 
     st.stop()
 
@@ -59,18 +58,16 @@ if not groq_key:
 @st.cache_resource
 def load_embedding_model():
 
-    model = SentenceTransformer(
+    return SentenceTransformer(
         "all-MiniLM-L6-v2"
     )
-
-    return model
 
 
 embedding_model = load_embedding_model()
 
 
 # ==================================================
-# STEP 4: SENTENCE TRANSFORMER WRAPPER
+# STEP 4: EMBEDDING WRAPPER
 # ==================================================
 
 class SentenceTransformerEmbeddings(Embeddings):
@@ -83,7 +80,6 @@ class SentenceTransformerEmbeddings(Embeddings):
         )
 
         return embeddings.tolist()
-
 
     def embed_query(self, text):
 
@@ -99,20 +95,16 @@ langchain_embeddings = SentenceTransformerEmbeddings()
 
 
 # ==================================================
-# STEP 5: GROQ LLM
+# STEP 5: LOAD GROQ LLM
 # ==================================================
 
 @st.cache_resource
 def load_llm():
 
     return ChatGroq(
-
         model="openai/gpt-oss-20b",
-
         temperature=0,
-
         api_key=groq_key
-
     )
 
 
@@ -127,26 +119,26 @@ prompt = ChatPromptTemplate.from_template("""
 
 You are a helpful YouTube video question-answering assistant.
 
-Answer the user's question using ONLY the
-provided transcript context.
+Answer the user's question using ONLY
+the provided transcript context.
 
-Rules:
+Instructions:
 
 1. Give simple and clear answers.
 2. Do not invent information.
-3. If the answer is unavailable in the context,
+3. Do not use outside knowledge.
+4. If the answer is not available in the context,
    say:
 
-   I could not find this information
-   in the video transcript.
+"I could not find this information in the video transcript."
 
-4. Use bullet points when necessary.
+5. Use bullet points when necessary.
 
-Context:
+Transcript Context:
 
 {context}
 
-Question:
+User Question:
 
 {question}
 
@@ -156,7 +148,7 @@ Answer:
 
 
 # ==================================================
-# STEP 7: EXTRACT VIDEO ID
+# STEP 7: EXTRACT YOUTUBE VIDEO ID
 # ==================================================
 
 def extract_video_id(url):
@@ -175,10 +167,7 @@ def extract_video_id(url):
 
     for pattern in patterns:
 
-        match = re.search(
-            pattern,
-            url
-        )
+        match = re.search(pattern, url)
 
         if match:
 
@@ -188,36 +177,30 @@ def extract_video_id(url):
 
 
 # ==================================================
-# STEP 8: GET YOUTUBE TRANSCRIPT
+# STEP 8: GET AUTOMATIC TRANSCRIPT
 # ==================================================
 
 def get_transcript(video_id):
 
     api = YouTubeTranscriptApi()
 
-    try:
+    transcript_list = api.fetch(
+        video_id,
+        languages=["en", "hi"]
+    )
 
-        transcript_list = api.fetch(
-            video_id,
-            languages=["en", "hi"]
+    transcript = " ".join(
+        item.text
+        for item in transcript_list
+    )
+
+    if not transcript.strip():
+
+        raise ValueError(
+            "Transcript is empty."
         )
 
-        transcript = " ".join(
-            snippet.text
-            for snippet in transcript_list
-        )
-
-        if not transcript.strip():
-
-            raise ValueError("Empty transcript.")
-
-        return transcript
-
-    except Exception as e:
-
-        raise RuntimeError(
-            f"Transcript retrieval failed: {str(e)}"
-        )
+    return transcript
 
 
 # ==================================================
@@ -232,13 +215,11 @@ def clean_transcript(transcript):
         transcript
     )
 
-    transcript = transcript.strip()
-
-    return transcript
+    return transcript.strip()
 
 
 # ==================================================
-# STEP 10: TEXT CHUNKING
+# STEP 10: SPLIT TEXT INTO CHUNKS
 # ==================================================
 
 def split_transcript(transcript):
@@ -249,7 +230,12 @@ def split_transcript(transcript):
 
         chunk_overlap=200,
 
-        separators=["\n\n", "\n", " ", ""]
+        separators=[
+            "\n\n",
+            "\n",
+            " ",
+            ""
+        ]
 
     )
 
@@ -297,13 +283,21 @@ def create_vectorstore(transcript):
         transcript
     )
 
+    if not clean_text:
+
+        raise ValueError(
+            "Transcript cannot be empty."
+        )
+
     chunks = split_transcript(
         clean_text
     )
 
     if not chunks:
 
-        raise ValueError("No text chunks generated.")
+        raise ValueError(
+            "No chunks created."
+        )
 
     documents = create_documents(
         chunks
@@ -317,52 +311,11 @@ def create_vectorstore(transcript):
 
     )
 
-    return vectorstore
+    return vectorstore, len(chunks)
 
 
 # ==================================================
-# STEP 13: SAVE FAISS DATABASE
-# ==================================================
-
-def save_vectorstore(vectorstore, video_id):
-
-    os.makedirs(
-        "vector_db",
-        exist_ok=True
-    )
-
-    save_path = f"vector_db/{video_id}"
-
-    vectorstore.save_local(
-        save_path
-    )
-
-    return save_path
-
-
-# ==================================================
-# STEP 14: LOAD FAISS DATABASE
-# ==================================================
-
-def load_vectorstore(video_id):
-
-    save_path = f"vector_db/{video_id}"
-
-    vectorstore = FAISS.load_local(
-
-        save_path,
-
-        langchain_embeddings,
-
-        allow_dangerous_deserialization=True
-
-    )
-
-    return vectorstore
-
-
-# ==================================================
-# STEP 15: STREAMLIT SESSION STATE
+# STEP 13: SESSION STATE
 # ==================================================
 
 if "vectorstore" not in st.session_state:
@@ -385,13 +338,20 @@ if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
 
+if "transcript_source" not in st.session_state:
+
+    st.session_state.transcript_source = None
+
+
 # ==================================================
-# STEP 16: VIDEO INPUT
+# STEP 14: YOUTUBE URL INPUT
 # ==================================================
+
+st.subheader("📹 Enter YouTube Video")
 
 youtube_url = st.text_input(
 
-    "Enter YouTube Video URL",
+    "YouTube Video URL",
 
     placeholder="https://www.youtube.com/watch?v=..."
 
@@ -399,22 +359,29 @@ youtube_url = st.text_input(
 
 
 # ==================================================
-# STEP 17: MANUAL TRANSCRIPT FALLBACK
+# STEP 15: MANUAL TRANSCRIPT INPUT
 # ==================================================
+
+st.subheader("📝 Manual Transcript")
+
+st.write(
+    "If automatic transcript extraction fails, "
+    "paste your transcript here."
+)
 
 manual_transcript = st.text_area(
 
-    "Or paste transcript manually",
+    "Paste Transcript",
 
-    placeholder="Paste your video transcript here...",
+    placeholder="Paste your YouTube video transcript here...",
 
-    height=150
+    height=200
 
 )
 
 
 # ==================================================
-# STEP 18: PROCESS VIDEO
+# STEP 16: PROCESS VIDEO
 # ==================================================
 
 if st.button(
@@ -426,17 +393,25 @@ if st.button(
 
     video_id = None
 
+    transcript_source = None
+
+    # Check URL
+
     if youtube_url.strip():
 
         video_id = extract_video_id(
-            youtube_url
+            youtube_url.strip()
         )
 
         if not video_id:
 
-            st.error("Invalid YouTube URL.")
+            st.error(
+                "Invalid YouTube URL."
+            )
 
             st.stop()
+
+        # Automatic transcript extraction
 
         try:
 
@@ -448,8 +423,10 @@ if st.button(
                     video_id
                 )
 
+            transcript_source = "Automatic YouTube Transcript"
+
             st.success(
-                "YouTube transcript fetched successfully!"
+                "Automatic transcript fetched successfully!"
             )
 
         except Exception as e:
@@ -464,30 +441,37 @@ if st.button(
 
         transcript = manual_transcript.strip()
 
+        transcript_source = "Manual Transcript"
+
         st.info(
             "Using manually provided transcript."
         )
+
+    # Check transcript availability
 
     if not transcript:
 
         st.error(
             "Transcript unavailable. "
-            "Please paste a transcript manually."
+            "Enter a URL with available captions "
+            "or paste a transcript manually."
         )
 
-        st.stop()
+    else:
 
-    # Create vector database
+        # Create vector database
 
-    try:
+        try:
 
-        with st.spinner(
-            "Creating embeddings and FAISS database..."
-        ):
+            with st.spinner(
+                "Cleaning text, creating chunks and embeddings..."
+            ):
 
-            vectorstore = create_vectorstore(
-                transcript
-            )
+                vectorstore, total_chunks = create_vectorstore(
+                    transcript
+                )
+
+            # Save in session
 
             st.session_state.vectorstore = vectorstore
 
@@ -495,72 +479,44 @@ if st.button(
 
             st.session_state.processed = True
 
+            st.session_state.transcript_source = transcript_source
+
             st.session_state.chat_history = []
 
-            # Save database when a video ID exists
-
-            if video_id:
-
-                save_vectorstore(
-                    vectorstore,
-                    video_id
-                )
-
-        st.success(
-            "✅ Video processed successfully!"
-        )
-
-    except Exception as e:
-
-        st.error(
-            f"Processing error: {e}"
-        )
-
-
-# ==================================================
-# STEP 19: LOAD EXISTING DATABASE
-# ==================================================
-
-with st.expander("Load existing FAISS database"):
-
-    load_video_id = st.text_input(
-        "Enter previously processed Video ID"
-    )
-
-    if st.button("Load Database"):
-
-        try:
-
-            vectorstore = load_vectorstore(
-                load_video_id
+            st.success(
+                "✅ Video processed successfully!"
             )
 
-            st.session_state.vectorstore = vectorstore
+            st.write(
+                f"Transcript source: {transcript_source}"
+            )
 
-            st.session_state.video_id = load_video_id
-
-            st.session_state.processed = True
-
-            st.session_state.chat_history = []
-
-            st.success("Database loaded successfully!")
+            st.write(
+                f"Total chunks created: {total_chunks}"
+            )
 
         except Exception as e:
 
             st.error(
-                f"Database loading failed: {e}"
+                f"Vector database error: {e}"
             )
 
 
 # ==================================================
-# STEP 20: QUESTION ANSWERING
+# STEP 17: QUESTION ANSWERING
 # ==================================================
 
 if st.session_state.processed:
 
     st.divider()
 
-    st.subheader("💬 Ask Questions About Your Video")
+    st.subheader(
+        "💬 Ask Questions About Your Video"
+    )
+
+    st.caption(
+        f"Transcript source: {st.session_state.transcript_source}"
+    )
 
     question = st.text_input(
 
@@ -586,10 +542,10 @@ if st.session_state.processed:
             try:
 
                 with st.spinner(
-                    "Searching transcript..."
+                    "Searching transcript and generating answer..."
                 ):
 
-                    # Retriever
+                    # RETRIEVER
 
                     retriever = (
 
@@ -607,13 +563,13 @@ if st.session_state.processed:
 
                     )
 
-                    # Retrieve relevant documents
+                    # RETRIEVE DOCUMENTS
 
                     docs = retriever.invoke(
                         question
                     )
 
-                    # Create context
+                    # CREATE CONTEXT
 
                     context = "\n\n".join(
 
@@ -623,7 +579,7 @@ if st.session_state.processed:
 
                     )
 
-                    # Prompt
+                    # PROMPT
 
                     messages = prompt.invoke({
 
@@ -633,7 +589,7 @@ if st.session_state.processed:
 
                     })
 
-                    # Generate answer
+                    # GROQ RESPONSE
 
                     response = llm.invoke(
                         messages
@@ -641,13 +597,15 @@ if st.session_state.processed:
 
                     answer = response.content
 
-                    # Store history
+                    # SAVE CHAT HISTORY
 
                     st.session_state.chat_history.append({
 
                         "question": question,
 
-                        "answer": answer
+                        "answer": answer,
+
+                        "sources": docs
 
                     })
 
@@ -659,16 +617,20 @@ if st.session_state.processed:
 
 
 # ==================================================
-# STEP 21: DISPLAY CHAT HISTORY
+# STEP 18: DISPLAY CHAT HISTORY
 # ==================================================
 
 if st.session_state.chat_history:
 
     st.divider()
 
-    st.subheader("📚 Conversation History")
+    st.subheader(
+        "📚 Chat History"
+    )
 
-    for chat in st.session_state.chat_history:
+    for i, chat in enumerate(
+        st.session_state.chat_history
+    ):
 
         with st.chat_message("user"):
 
@@ -682,14 +644,32 @@ if st.session_state.chat_history:
                 chat["answer"]
             )
 
+            with st.expander(
+                "View retrieved transcript chunks"
+            ):
+
+                for doc in chat["sources"]:
+
+                    st.write(
+                        f"Chunk {doc.metadata['chunk_id']}"
+                    )
+
+                    st.write(
+                        doc.page_content
+                    )
+
+                    st.divider()
+
 
 # ==================================================
-# STEP 22: CLEAR CHAT
+# STEP 19: CLEAR CHAT
 # ==================================================
 
 if st.session_state.processed:
 
-    if st.button("🗑️ Clear Chat History"):
+    if st.button(
+        "🗑️ Clear Chat History"
+    ):
 
         st.session_state.chat_history = []
 
